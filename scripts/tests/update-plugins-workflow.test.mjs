@@ -15,8 +15,19 @@ const stepNamed = (name) => {
 };
 
 describe("the update plugins workflow", () => {
-    test("it runs daily at 05:23 UTC and by hand", () => {
+    test("it runs daily at 05:23 UTC and by hand, where it's a dry run unless you untick it", () => {
         assert.match(workflow, /^on:\n {4}schedule:\n {8}- cron: "23 5 \* \* \*"\n {4}workflow_dispatch:\n/m);
+        assert.match(
+            workflow,
+            /^ {4}workflow_dispatch:\n {8}inputs:\n {12}dry_run:\n {16}description: [^\n]+\n {16}required: true\n {16}type: boolean\n {16}default: true\n/m,
+        );
+    });
+
+    test("only a hand run can be a dry run, and a dry run never commits", () => {
+        const script = stepNamed("Read mod.io and rewrite the tables");
+        assert.match(script, /DRY_RUN: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.dry_run \}\}/);
+        assert.match(script, /if \[ "\$DRY_RUN" = "true" \]; then\n {20}node scripts\/update-plugins\.mjs --dry-run\n {18}else\n {20}node scripts\/update-plugins\.mjs\n {18}fi/);
+        assert.match(stepNamed("Commit the README if it changed"), /^ {14}if: github\.event_name != 'workflow_dispatch' \|\| !inputs\.dry_run$/m);
     });
 
     test("it may only write the repository's contents", () => {
@@ -26,7 +37,7 @@ describe("the update plugins workflow", () => {
 
     test("the API key reaches the script step and nothing else", () => {
         assert.equal(workflow.match(/MODIO_API_KEY/g).length, 2);
-        assert.match(stepNamed("Read mod.io and rewrite the tables"), /MODIO_API_KEY: \$\{\{ secrets\.MODIO_API_KEY \}\}\n {14}run: node scripts\/update-plugins\.mjs/);
+        assert.match(stepNamed("Read mod.io and rewrite the tables"), /^ {18}MODIO_API_KEY: \$\{\{ secrets\.MODIO_API_KEY \}\}$/m);
     });
 
     test("it uses the Node 24 versions of the actions, and Node 24", () => {

@@ -4,6 +4,12 @@ on:
     schedule:
         - cron: "23 5 * * *"
     workflow_dispatch:
+        inputs:
+            dry_run:
+                description: Show what would change, and the reason for each mod, without changing the README or committing.
+                required: true
+                type: boolean
+                default: true
 
 permissions:
     contents: write
@@ -37,9 +43,16 @@ jobs:
             - name: Read mod.io and rewrite the tables
               env:
                   MODIO_API_KEY: ${{ secrets.MODIO_API_KEY }}
-              run: node scripts/update-plugins.mjs
+                  DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+              run: |
+                  if [ "$DRY_RUN" = "true" ]; then
+                    node scripts/update-plugins.mjs --dry-run
+                  else
+                    node scripts/update-plugins.mjs
+                  fi
 
             - name: Commit the README if it changed
+              if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
               run: |
                   if git diff --quiet -- profile/README.md; then
                     echo "profile/README.md didn't change, so there's nothing to commit."
