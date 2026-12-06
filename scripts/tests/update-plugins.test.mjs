@@ -308,6 +308,54 @@ const run = async (readme, answers, extra = {}, tokens = {}) =>
 
 const reasonRowOf = (summary, name) => summary.find((line) => line.startsWith(`| ${name} (`));
 
+// mod.io answers that agree with a README's tables: each row whose Get it cell
+// is on the Plugin Hub is live, at the version in its Version cell, linked to
+// the same page; every other row is not live. Columns are found by heading.
+const answersMatching = (readme) => {
+    const shown = new Map();
+    const cellsOf = (line) =>
+        line
+            .trim()
+            .replace(/^\|/, "")
+            .replace(/\|$/, "")
+            .split("|")
+            .map((each) => each.trim());
+    const text = readme.replace(/\r\n/g, "\n");
+    for (const marker of ["plugins", "libraries"]) {
+        const region = text.slice(text.indexOf(`<!-- ${marker}:start -->`), text.indexOf(`<!-- ${marker}:end -->`));
+        const [heading, , ...lines] = region.split("\n").filter((line) => line.trim().startsWith("|"));
+        const columns = cellsOf(heading);
+        const versionAt = columns.indexOf("Version");
+        const getItAt = columns.indexOf("Get it");
+        for (const line of lines) {
+            const cells = cellsOf(line);
+            const name = cells[0].replace(/^\[(.*)\]\([^)]*\)$/, "$1");
+            const link = /^\[Plugin Hub\]\((https:\/\/[^)\s]+)\)$/.exec(cells[getItAt])?.[1] ?? null;
+            if (link !== null || cells[getItAt] === "Plugin Hub") {
+                shown.set(name, { version: (versionAt === -1 ? "" : cells[versionAt]) || "1.0.0", link });
+            }
+        }
+    }
+    const answers = firstRunAnswers();
+    return {
+        ...answers,
+        releases: [],
+        mods: answers.mods.map((mod) => {
+            const row = ROWS.find((each) => each.modId === mod.id);
+            if (row === undefined) {
+                return mod;
+            }
+            const onPage = shown.get(row.name);
+            if (onPage === undefined) {
+                return unacceptedMod(mod.id);
+            }
+            const nameId = onPage.link === null ? row.slug ?? row.name.toLowerCase() : onPage.link.split("/").at(-1);
+            const live = liveMod({ id: mod.id, nameId, file: { id: mod.id * 10, version: onPage.version } });
+            return onPage.link === null ? live : { ...live, profile_url: onPage.link };
+        }),
+    };
+};
+
 describe("the data file", () => {
     test("it holds today's rows, in today's order, in their tables", () => {
         assert.deepEqual(
@@ -359,17 +407,52 @@ describe("the first run", () => {
     });
 
     test("the README in this repository has its markers, and a run changes nothing outside them", async () => {
-        // Only the text outside the markers is compared, so this still
-        // passes once the daily run has rewritten the tables.
+        // The fake mod.io is built from the README's own tables, so this
+        // holds whatever versions the daily run has written there since.
+        const committed = readFileSync(README_PATH, "utf8");
+        for (const marker of ["plugins", "libraries"]) {
+            assert.equal(committed.split(`<!-- ${marker}:start -->`).length, 2, `one ${marker} start marker`);
+            assert.equal(committed.split(`<!-- ${marker}:end -->`).length, 2, `one ${marker} end marker`);
+        }
         const outside = (text) =>
             text
                 .replace(/\r\n/g, "\n")
                 .replace(/(<!-- (plugins|libraries):start -->)[\s\S]*?(<!-- \2:end -->)/g, "$1$3");
-        const committed = readFileSync(README_PATH, "utf8");
-        const { error, after } = await run(committed, firstRunAnswers());
+        const { error, after } = await run(committed, answersMatching(committed));
         assert.equal(error, null);
         assert.equal(outside(after), outside(committed));
         assert.equal(after.includes("\r\n"), committed.includes("\r\n"), "line endings kept");
+    });
+
+    test("the fake mod.io built from a README matches what that README shows", () => {
+        const live = (answers) =>
+            answers.mods
+                .filter((mod) => ROWS.some((row) => row.modId === mod.id))
+                .filter((mod) => mod.status === 1 && mod.visible === 1 && mod.modfile !== null)
+                .map((mod) => [mod.id, mod.modfile.version, mod.profile_url]);
+        // The first run's page, four and five column tables, and the hand
+        // written Plugin Hub with no version all read as expected.
+        assert.deepEqual(live(answersMatching(FIRST_RUN)), [[IDS.mes, "1.0.1", pageOf("menu-entry-swapper")]]);
+        assert.deepEqual(live(answersMatching(MARKED)), [[IDS.mes, "1.0.0", pageOf("menu-entry-swapper")]]);
+        const later = FIRST_RUN.replace(
+            "|  | 1.0.0 in review | Coming soon |",
+            "| 1.0.1 |  | [Plugin Hub](https://mod.io/g/runescape/m/farming-timer) |",
+        ).replace("|  |  | Coming soon to the Plugin Hub |", "| 0.1.3 |  | [Plugin Hub](https://mod.io/g/runescape/m/rsprite) |");
+        assert.deepEqual(live(answersMatching(later)), [
+            [IDS.mes, "1.0.1", pageOf("menu-entry-swapper")],
+            [IDS.farming, "1.0.1", pageOf("farming-timer")],
+            [IDS.rsprite, "0.1.3", pageOf("rsprite")],
+        ]);
+        // The same page as written before the Next column, as the README is today.
+        const fourColumns = later
+            .split("\n")
+            .map((line) => {
+                const cells = line.split(" | ");
+                return line.startsWith("| ") && cells.length === 5 ? [...cells.slice(0, 3), cells[4]].join(" | ") : line;
+            })
+            .join("\n");
+        assert.match(fourColumns, /^\| Plugin \| What it does \| Version \| Get it \|$/m);
+        assert.deepEqual(live(answersMatching(fourColumns)), live(answersMatching(later)));
     });
 
     test("a second run with nothing new on mod.io writes nothing", async () => {
