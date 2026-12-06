@@ -2,19 +2,24 @@
 // from mod.io, between their start and end markers. Everything else in the
 // README is left exactly as it is.
 //
-// It stops, and writes nothing, when mod.io can't be read for any mod, or when
-// a plugin shown as on the Plugin Hub would come off the page. Taking a plugin
-// off the page is a hand edit only. With --dry-run it shows what it would
-// write and writes nothing.
+// mod.io is read with a read only personal access token, from
+// MODIO_ACCESS_TOKEN, sent as a bearer token: one paged GET /me/mods, and
+// GET /me/files for a mod only when its live file isn't its modfile.
+//
+// It stops, and writes nothing, when mod.io can't be read, when a mod isn't in
+// /me/mods, or when a plugin shown as on the Plugin Hub would come off the
+// page. Taking a plugin off the page is a hand edit only. With --dry-run it
+// shows what it would write and writes nothing.
 
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-// RuneScape's game id on mod.io, from the address of its logo on
-// https://mod.io/g/runescape (thumb.modcdn.io/games/327e/13295/...).
-export const MODIO_GAME_ID = 13295;
-export const MODIO_HOST = `https://g-${MODIO_GAME_ID}.modapi.io/v1`;
+// The API host for the mod.io user who owns the plugins. A personal access
+// token is read on its own user's host; rs3-plugins reads the same one.
+export const MODIO_HOST = "https://u-62392260.modapi.io/v1";
+export const PAGE_LIMIT = 100;
+export const MOST_PAGES = 10;
 export const PLATFORMS = Object.freeze(["windows", "mac", "linux"]);
 export const TIMEOUT_MS = 15000;
 
@@ -30,7 +35,6 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 export const README_PATH = join(root, "profile", "README.md");
 export const DATA_PATH = join(root, "data", "plugins.json");
 
-export class ModioFailure extends Error {}
 export class ReadmeError extends Error {}
 export class UpdateStopped extends Error {
     constructor(message, summary) {
@@ -64,13 +68,19 @@ export const parseRows = (text) => {
     return rows;
 };
 
+const sentence = (text) => (/[.!?]$/.test(text) ? text : `${text}.`);
+const isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+const errorRefOf = (body) => body?.error?.error_ref ?? null;
+const errorMessageOf = (body) => (typeof body?.error?.message === "string" ? body.error.message : null);
+
 // One GET. Never throws for anything mod.io or the network does: the answer,
 // or why there wasn't one, goes back to be explained.
-const getJson = async ({ path, apiKey, fetchFunction, timeoutMs }) => {
+const getJson = async ({ path, query, token, fetchFunction, timeoutMs }) => {
     let response;
     try {
-        response = await fetchFunction(`${MODIO_HOST}${path}?api_key=${encodeURIComponent(apiKey)}`, {
-            headers: { accept: "application/json" },
+        response = await fetchFunction(`${MODIO_HOST}${path}?${new URLSearchParams(query)}`, {
+            method: "GET",
+            headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
             signal: AbortSignal.timeout(timeoutMs),
         });
     } catch (error) {
@@ -86,10 +96,41 @@ const getJson = async ({ path, apiKey, fetchFunction, timeoutMs }) => {
     return { httpStatus: response.status, body, problem: null };
 };
 
-const errorRefOf = (body) => body?.error?.error_ref ?? null;
-const errorMessageOf = (body) => (typeof body?.error?.message === "string" ? body.error.message : null);
+const describeAnswer = (answer) => {
+    if (answer.httpStatus === null) {
+        return `mod.io couldn't be reached: ${answer.problem}`;
+    }
+    const ref = errorRefOf(answer.body);
+    const message = errorMessageOf(answer.body);
+    return `mod.io answered ${answer.httpStatus}${ref === null ? "" : `, error_ref ${ref}`}${message === null ? "" : `: ${message}`}`;
+};
 
-const isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+// Every page of a /me listing, PAGE_LIMIT at a time. Never throws: items is
+// the whole list, or null with why it stopped and the answer that stopped it.
+export const listAll = async ({ path, query = {}, token, fetchFunction = fetch, timeoutMs = TIMEOUT_MS }) => {
+    const items = [];
+    let answer = null;
+    for (let page = 0; page < MOST_PAGES; page += 1) {
+        answer = await getJson({
+            path,
+            query: { ...query, _limit: String(PAGE_LIMIT), _offset: String(items.length) },
+            token,
+            fetchFunction,
+            timeoutMs,
+        });
+        if (answer.httpStatus !== 200) {
+            return { items: null, answer, why: `GET ${path}: ${describeAnswer(answer)}` };
+        }
+        if (!isObject(answer.body) || !Array.isArray(answer.body.data) || !Number.isInteger(answer.body.result_total)) {
+            return { items: null, answer, why: `GET ${path}: mod.io answered 200 without a data list and result_total` };
+        }
+        items.push(...answer.body.data);
+        if (answer.body.data.length === 0 || items.length >= answer.body.result_total) {
+            return { items, answer, why: null };
+        }
+    }
+    return { items: null, answer, why: `GET ${path}: more than ${MOST_PAGES} pages of ${PAGE_LIMIT}` };
+};
 
 export const platformsOf = (mod) =>
     (Array.isArray(mod?.platforms) ? mod.platforms : []).map((entry) => ({
@@ -130,23 +171,13 @@ const compareVersions = (first, second) => {
     return 0;
 };
 
-const describeAnswer = (answer) => {
-    if (answer.httpStatus === null) {
-        return `mod.io couldn't be reached: ${answer.problem}`;
-    }
-    const ref = errorRefOf(answer.body);
-    const message = errorMessageOf(answer.body);
-    return `mod.io answered ${answer.httpStatus}${ref === null ? "" : `, error_ref ${ref}`}${message === null ? "" : `: ${message}`}`;
-};
-
-// Reads one mod and says why it's live, not live, or couldn't be told.
-// state is "live", "not live" or "failed"; rule is the reason in words.
-export const readModStatus = async ({ row, apiKey, fetchFunction = fetch, timeoutMs = TIMEOUT_MS }) => {
-    const answer = await getJson({ path: `/games/${MODIO_GAME_ID}/mods/${row.modId}`, apiKey, fetchFunction, timeoutMs });
-    const mod = answer.httpStatus === 200 && isObject(answer.body) ? answer.body : null;
+// Says why one mod is live, not live, or couldn't be told, from the /me/mods
+// listing. state is "live", "not live" or "failed"; rule is the reason in words.
+const decideMod = async ({ row, listing, token, fetchFunction, timeoutMs }) => {
+    const mod = listing.items?.find((each) => isObject(each) && each.id === row.modId) ?? null;
     const details = {
-        httpStatus: answer.httpStatus,
-        errorRef: errorRefOf(answer.body),
+        httpStatus: listing.answer?.httpStatus ?? null,
+        errorRef: errorRefOf(listing.answer?.body),
         status: mod?.status ?? null,
         visible: mod?.visible ?? null,
         platforms: platformsOf(mod),
@@ -154,14 +185,14 @@ export const readModStatus = async ({ row, apiKey, fetchFunction = fetch, timeou
     };
     const result = (state, rule, extra = {}) => ({ name: row.name, modId: row.modId, state, rule, details, ...extra });
 
-    if (answer.httpStatus !== 200) {
-        return result("failed", describeAnswer(answer));
+    if (listing.items === null) {
+        return result("failed", listing.why);
     }
     if (mod === null) {
-        return result("failed", "mod.io answered 200 with something other than a JSON object");
+        return result("failed", `mod ${row.modId} isn't in /me/mods, which listed ${listing.items.length} mods`);
     }
     if (typeof mod.status !== "number" || typeof mod.visible !== "number") {
-        return result("failed", "mod.io's answer has no status or visible");
+        return result("failed", "its entry in /me/mods has no status or visible");
     }
     if (mod.status !== ACCEPTED) {
         return result("not live", `status is ${mod.status}, and only 1 (accepted) can be live`);
@@ -174,24 +205,29 @@ export const readModStatus = async ({ row, apiKey, fetchFunction = fetch, timeou
         return result("not live", "accepted and public, but no live file on windows, mac or linux, and no modfile");
     }
     if (typeof mod.profile_url !== "string" || !mod.profile_url.startsWith("https://")) {
-        return result("failed", "accepted, public and with a live file, but mod.io's answer has no profile_url to link");
+        return result("failed", "accepted, public and with a live file, but its entry in /me/mods has no profile_url to link");
     }
+    let fileList = null;
     const versions = [];
     for (const fileId of files.ids) {
         if (fileId === mod.modfile?.id && typeof mod.modfile?.version === "string") {
             versions.push(mod.modfile.version);
             continue;
         }
-        const fileAnswer = await getJson({
-            path: `/games/${MODIO_GAME_ID}/mods/${row.modId}/files/${fileId}`,
-            apiKey,
-            fetchFunction,
-            timeoutMs,
-        });
-        if (fileAnswer.httpStatus !== 200 || typeof fileAnswer.body?.version !== "string") {
-            return result("failed", `the live file ${fileId} couldn't be read: ${describeAnswer(fileAnswer)}`);
+        if (fileList === null) {
+            fileList = await listAll({ path: "/me/files", query: { mod_id: String(row.modId) }, token, fetchFunction, timeoutMs });
+            if (fileList.items === null) {
+                return result("failed", `the live file ${fileId} couldn't be read: ${fileList.why}`);
+            }
         }
-        versions.push(fileAnswer.body.version);
+        const file = fileList.items.find((each) => isObject(each) && each.id === fileId);
+        if (file === undefined) {
+            return result("failed", `the live file ${fileId} isn't in /me/files for mod ${row.modId}`);
+        }
+        if (typeof file.version !== "string") {
+            return result("failed", `the live file ${fileId} has no version in /me/files`);
+        }
+        versions.push(file.version);
     }
     // If the platforms differ, show the oldest, which every player has.
     const version = versions.sort(compareVersions)[0].trim();
@@ -199,6 +235,17 @@ export const readModStatus = async ({ row, apiKey, fetchFunction = fetch, timeou
         return result("failed", "the live file has no version");
     }
     return result("live", `accepted and public, with the live file from ${files.from}`, { version, url: mod.profile_url });
+};
+
+// Reads /me/mods once, then decides every row. listingProblem is set when
+// /me/mods itself couldn't be read, so the run reports that once.
+export const readStatuses = async ({ rows, token, fetchFunction = fetch, timeoutMs = TIMEOUT_MS }) => {
+    const listing = await listAll({ path: "/me/mods", token, fetchFunction, timeoutMs });
+    const results = [];
+    for (const row of rows) {
+        results.push(await decideMod({ row, listing, token, fetchFunction, timeoutMs }));
+    }
+    return { results, listingProblem: listing.items === null ? sentence(`/me/mods couldn't be read: ${listing.why}`) : null };
 };
 
 const cell = (text) => String(text).replace(/\|/g, "\\|").replace(/\s+/g, " ").trim();
@@ -358,35 +405,34 @@ export const reasonLines = (results) => [
 export const updatePlugins = async ({
     readmePath = README_PATH,
     dataPath = DATA_PATH,
-    apiKey,
+    token,
     fetchFunction = fetch,
     timeoutMs = TIMEOUT_MS,
     writeFile = writeFileSync,
     dryRun = false,
 }) => {
     const title = dryRun ? "### Plugin versions, dry run" : "### Plugin versions";
-    if (typeof apiKey !== "string" || apiKey.trim() === "") {
-        const message = "MODIO_API_KEY isn't set, so mod.io can't be read.";
+    if (typeof token !== "string" || token.trim() === "") {
+        const message = "MODIO_ACCESS_TOKEN isn't set, so mod.io can't be read.";
         throw new UpdateStopped(message, [title, "", `**Stopped.** ${message} profile/README.md was left as it was.`]);
     }
-    // Any api_key value in an address is hidden, and so is the key itself
-    // wherever else it appears. mod.io keys are 32 characters, so a key this
-    // long can't match ordinary words.
-    const hideKey = (line) => {
-        const withoutAddresses = line.replace(/api_key=[^&\s)"'`]*/g, "api_key=***");
-        return apiKey.length >= 8 ? withoutAddresses.split(apiKey).join("***") : withoutAddresses;
+    // Any bearer value is hidden, and so is the token itself wherever else it
+    // appears. Personal access tokens are long, so one can't match ordinary
+    // words; a very short one is only hidden after "Bearer".
+    const hideToken = (line) => {
+        const withoutBearer = line.replace(/Bearer\s+[^\s|"'`)]+/gi, "Bearer ***");
+        return token.length >= 8 ? withoutBearer.split(token).join("***") : withoutBearer;
     };
     const rows = parseRows(readFileSync(dataPath, "utf8"));
     const readme = readFileSync(readmePath, "utf8");
     const liveOnPage = liveNamesOnPage(readme);
 
-    const results = [];
-    for (const row of rows) {
-        results.push(await readModStatus({ row, apiKey, fetchFunction, timeoutMs }));
-    }
+    const { results, listingProblem } = await readStatuses({ rows, token, fetchFunction, timeoutMs });
 
     const problems = [
-        ...results.filter((each) => each.state === "failed").map((each) => `${each.name}: ${each.rule}.`),
+        ...(listingProblem === null
+            ? results.filter((each) => each.state === "failed").map((each) => sentence(`${each.name}: ${each.rule}`))
+            : [listingProblem]),
         ...results
             .filter((each) => each.state === "not live" && liveOnPage.has(each.name))
             .map(
@@ -415,7 +461,7 @@ export const updatePlugins = async ({
 
     if (problems.length > 0) {
         summary.push("**Stopped.** profile/README.md was left as it was:", "", ...problems.map((each) => `- ${each}`));
-        throw new UpdateStopped(problems.map(hideKey).join(" "), summary.map(hideKey));
+        throw new UpdateStopped(problems.map(hideToken).join(" "), summary.map(hideToken));
     }
 
     if (dryRun) {
@@ -426,7 +472,7 @@ export const updatePlugins = async ({
     } else {
         summary.push("profile/README.md is already up to date.");
     }
-    return { changed, written: changed && !dryRun, results, summary: summary.map(hideKey) };
+    return { changed, written: changed && !dryRun, results, summary: summary.map(hideToken) };
 };
 
 const isRunDirectly = () => process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
@@ -440,14 +486,14 @@ const writeSummary = (lines) => {
 
 if (isRunDirectly()) {
     const dryRun = process.argv.slice(2).includes("--dry-run");
-    updatePlugins({ apiKey: process.env.MODIO_API_KEY, dryRun })
+    updatePlugins({ token: process.env.MODIO_ACCESS_TOKEN, dryRun })
         .then(({ summary }) => writeSummary(summary))
         .catch((error) => {
             process.exitCode = 1;
             if (error instanceof UpdateStopped) {
                 writeSummary(error.summary);
             }
-            const known = error instanceof UpdateStopped || error instanceof ReadmeError || error instanceof ModioFailure;
+            const known = error instanceof UpdateStopped || error instanceof ReadmeError;
             const message = known ? error.message : String(error?.stack ?? error);
             console.log(`::error title=Plugin versions not updated::${message.split("\n")[0]} profile/README.md was left as it was.`);
             if (!known) {

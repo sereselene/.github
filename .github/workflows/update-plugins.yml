@@ -42,7 +42,7 @@ jobs:
 
             - name: Read mod.io and rewrite the tables
               env:
-                  MODIO_API_KEY: ${{ secrets.MODIO_API_KEY }}
+                  MODIO_ACCESS_TOKEN: ${{ secrets.MODIO_ACCESS_TOKEN }}
                   DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
               run: |
                   if [ "$DRY_RUN" = "true" ]; then

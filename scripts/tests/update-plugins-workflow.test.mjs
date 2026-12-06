@@ -35,9 +35,14 @@ describe("the update plugins workflow", () => {
         assert.equal(workflow.match(/^\s+[a-z-]+: (read|write)$/gm).length, 1);
     });
 
-    test("the API key reaches the script step and nothing else", () => {
-        assert.equal(workflow.match(/MODIO_API_KEY/g).length, 2);
-        assert.match(stepNamed("Read mod.io and rewrite the tables"), /^ {18}MODIO_API_KEY: \$\{\{ secrets\.MODIO_API_KEY \}\}$/m);
+    test("the access token reaches the script step and nothing else, and is the only mod.io secret", () => {
+        assert.equal(workflow.match(/MODIO_ACCESS_TOKEN/g).length, 2);
+        assert.match(stepNamed("Read mod.io and rewrite the tables"), /^ {18}MODIO_ACCESS_TOKEN: \$\{\{ secrets\.MODIO_ACCESS_TOKEN \}\}$/m);
+        for (const text of [workflow, readFileSync(join(root, "scripts", "update-plugins.mjs"), "utf8")]) {
+            const secrets = [...text.matchAll(/(?:secrets|process\.env)\.(MODIO_[A-Z_]+)/g)].map((each) => each[1]);
+            assert.deepEqual([...new Set(secrets)], ["MODIO_ACCESS_TOKEN"]);
+            assert.doesNotMatch(text, /api_key/);
+        }
     });
 
     test("it uses the Node 24 versions of the actions, and Node 24", () => {

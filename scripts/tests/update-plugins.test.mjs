@@ -6,8 +6,9 @@ import { describe, test } from "node:test";
 
 import {
     DATA_PATH,
-    MODIO_GAME_ID,
     MODIO_HOST,
+    MOST_PAGES,
+    PAGE_LIMIT,
     README_PATH,
     ReadmeError,
     UpdateStopped,
@@ -15,12 +16,12 @@ import {
     liveFilesOf,
     liveNamesOnPage,
     parseRows,
-    readModStatus,
+    readStatuses,
     renderReadme,
     updatePlugins,
 } from "../update-plugins.mjs";
 
-const API_KEY = "test-api-key";
+const TOKEN = "test-read-token-0123456789abcdef";
 const IDS = { mes: 6402302, farming: 6481301, rsprite: 6486459, fashion: 6486430, skills: 6486413, runic: 6517669 };
 
 const ROWS = parseRows(readFileSync(DATA_PATH, "utf8"));
@@ -30,7 +31,7 @@ const pageOf = (nameId) => `https://mod.io/g/runescape/m/${nameId}`;
 
 const liveMod = ({ id, nameId, file = { id: id * 10, version: "1.0.1" }, platforms = null }) => ({
     id,
-    game_id: MODIO_GAME_ID,
+    game_id: 13295,
     status: 1,
     visible: 1,
     name_id: nameId,
@@ -39,54 +40,70 @@ const liveMod = ({ id, nameId, file = { id: id * 10, version: "1.0.1" }, platfor
     platforms: platforms ?? ["windows", "mac", "linux"].map((platform) => ({ platform, modfile_live: file.id })),
 });
 
-const unacceptedMod = (id) => ({ id, game_id: MODIO_GAME_ID, status: 0, visible: 1, profile_url: pageOf("x"), modfile: null, platforms: [] });
+const unacceptedMod = (id) => ({ id, game_id: 13295, status: 0, visible: 1, profile_url: pageOf("x"), modfile: null, platforms: [] });
 
 const json = (body, status = 200) =>
     new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
 const modioError = (status, errorRef, message) => json({ error: { code: status, error_ref: errorRef, message } }, status);
 
-// Answers by mod id, or "file <id>" for a modfile. A request nobody set an
-// answer for fails the test.
-const fakeModio = (answers) => {
+// A fake mod.io for one user. mods is the /me/mods list, or a function giving
+// the answer to every /me/mods request; files maps a mod id to its /me/files
+// list, or such a function. Lists are cut into pages by _offset and _limit,
+// as mod.io does. Anything else fails the test.
+const fakeModio = ({ mods, files = {} }, { token = TOKEN } = {}) => {
     const requests = [];
+    const page = (list, parsed) => {
+        const offset = Number(parsed.searchParams.get("_offset"));
+        const limit = Number(parsed.searchParams.get("_limit"));
+        const data = list.slice(offset, offset + limit);
+        return json({ data, result_count: data.length, result_offset: offset, result_limit: limit, result_total: list.length });
+    };
     const fetchFunction = async (url, init) => {
         requests.push({ url, init });
         const parsed = new URL(url);
         assert.equal(`${parsed.origin}/v1`, MODIO_HOST);
-        assert.equal(parsed.searchParams.get("api_key"), API_KEY);
-        const file = /^\/v1\/games\/13295\/mods\/(\d+)\/files\/(\d+)$/.exec(parsed.pathname);
-        if (file !== null) {
-            const answer = answers[`file ${file[2]}`];
-            assert.ok(answer !== undefined, `an answer for file ${file[2]}`);
-            return typeof answer === "function" ? answer(init) : json(answer);
+        assert.deepEqual(init.headers, { Authorization: `Bearer ${token}`, Accept: "application/json" });
+        assert.equal(parsed.searchParams.get("_limit"), String(PAGE_LIMIT));
+        assert.ok(!parsed.search.includes("api_key"), "no api_key in the address");
+        if (parsed.pathname === "/v1/me/mods") {
+            return typeof mods === "function" ? mods(init, parsed) : page(mods, parsed);
         }
-        const mod = /^\/v1\/games\/13295\/mods\/(\d+)$/.exec(parsed.pathname);
-        assert.ok(mod !== null, `an expected path, not ${parsed.pathname}`);
-        const answer = answers[Number(mod[1])];
-        assert.ok(answer !== undefined, `an answer for mod ${mod[1]}`);
-        return typeof answer === "function" ? answer(init) : json(answer);
+        if (parsed.pathname === "/v1/me/files") {
+            const answer = files[parsed.searchParams.get("mod_id")];
+            assert.ok(answer !== undefined, `an answer for the files of mod ${parsed.searchParams.get("mod_id")}`);
+            return typeof answer === "function" ? answer(init, parsed) : page(answer, parsed);
+        }
+        return assert.fail(`an expected path, not ${parsed.pathname}`);
     };
     return { fetchFunction, requests };
 };
 
-// Menu Entry Swapper live, the rest answering 200 and saying why not.
+// Menu Entry Swapper live, the rest saying why not, and a mod of the same
+// user's from another game, which is never shown.
 const firstRunAnswers = () => ({
-    [IDS.mes]: liveMod({
-        id: IDS.mes,
-        nameId: "menu-entry-swapper",
-        file: { id: 8399120, version: "1.0.1" },
-        platforms: [
-            ...["windows", "mac", "linux"].map((platform) => ({ platform, status: 1, modfile_live: 8399120 })),
-            { platform: "source", status: 1, modfile_live: 8268258 },
-        ],
-    }),
-    [IDS.farming]: unacceptedMod(IDS.farming),
-    [IDS.runic]: unacceptedMod(IDS.runic),
-    [IDS.fashion]: unacceptedMod(IDS.fashion),
-    [IDS.skills]: { ...unacceptedMod(IDS.skills), status: 1, visible: 0 },
-    [IDS.rsprite]: { ...liveMod({ id: IDS.rsprite, nameId: "rsprite" }), modfile: null, platforms: [] },
+    mods: [
+        liveMod({
+            id: IDS.mes,
+            nameId: "menu-entry-swapper",
+            file: { id: 8399120, version: "1.0.1" },
+            platforms: [
+                ...["windows", "mac", "linux"].map((platform) => ({ platform, status: 1, modfile_live: 8399120 })),
+                { platform: "source", status: 1, modfile_live: 8268258 },
+            ],
+        }),
+        unacceptedMod(IDS.farming),
+        unacceptedMod(IDS.runic),
+        unacceptedMod(IDS.fashion),
+        { ...unacceptedMod(IDS.skills), status: 1, visible: 0 },
+        { ...liveMod({ id: IDS.rsprite, nameId: "rsprite" }), modfile: null, platforms: [] },
+        { ...liveMod({ id: 9000001, nameId: "elsewhere" }), game_id: 1 },
+    ],
+    files: {},
 });
+
+const replacing = (answers, id, mod) => ({ ...answers, mods: answers.mods.map((each) => (each.id === id ? mod : each)) });
+const without = (answers, id) => ({ ...answers, mods: answers.mods.filter((each) => each.id !== id) });
 
 const TODAY = `# Sereselene
 
@@ -173,7 +190,6 @@ const hangsUntilAborted = (init) =>
         });
     });
 
-
 const withTempReadme = async (readme, action) => {
     const folder = mkdtempSync(join(tmpdir(), "update-plugins-"));
     try {
@@ -185,14 +201,16 @@ const withTempReadme = async (readme, action) => {
     }
 };
 
-// Runs the update against a temporary README, recording every write.
+// Runs the update against a temporary README, recording every write and
+// every request.
 const run = async (readme, answers, extra = {}) =>
     withTempReadme(readme, async (readmePath) => {
         const writes = [];
+        const fake = fakeModio(answers);
         const options = {
             readmePath,
-            apiKey: API_KEY,
-            fetchFunction: fakeModio(answers).fetchFunction,
+            token: TOKEN,
+            fetchFunction: fake.fetchFunction,
             timeoutMs: 200,
             writeFile: (path, text) => {
                 writes.push(text);
@@ -207,7 +225,7 @@ const run = async (readme, answers, extra = {}) =>
         } catch (caught) {
             error = caught;
         }
-        return { outcome, error, writes, after: readFileSync(readmePath, "utf8") };
+        return { outcome, error, writes, requests: fake.requests, after: readFileSync(readmePath, "utf8") };
     });
 
 const reasonRowOf = (summary, name) => summary.find((line) => line.startsWith(`| ${name} (`));
@@ -268,9 +286,58 @@ describe("the first run", () => {
     });
 });
 
+describe("reading mod.io with the access token", () => {
+    test("one GET of /me/mods on the user's host, with the token as a bearer and never in the address", async () => {
+        const { error, requests } = await run(MARKED, firstRunAnswers());
+        assert.equal(error, null);
+        assert.equal(requests.length, 1);
+        assert.equal(requests[0].url, `https://u-62392260.modapi.io/v1/me/mods?_limit=${PAGE_LIMIT}&_offset=0`);
+        assert.equal(requests[0].init.method, "GET");
+        assert.equal(requests[0].init.headers.Authorization, `Bearer ${TOKEN}`);
+    });
+
+    test("it pages through /me/mods when there's more than one page, finding the six wherever they are", async () => {
+        const others = Array.from({ length: 230 }, (_, index) => unacceptedMod(9100000 + index));
+        const answers = firstRunAnswers();
+        const [mes, ...rest] = answers.mods;
+        const spread = { ...answers, mods: [...others.slice(0, 150), mes, ...others.slice(150), ...rest] };
+        const { error, after, requests } = await run(MARKED, spread);
+        assert.equal(error, null);
+        assert.deepEqual(
+            requests.map((each) => new URL(each.url).searchParams.get("_offset")),
+            ["0", "100", "200"],
+        );
+        assert.equal(after, FIRST_RUN);
+    });
+
+    test("it stops paging at an empty page, and refuses to page forever", async () => {
+        const shortTotal = { mods: (_, parsed) => json({ data: parsed.searchParams.get("_offset") === "0" ? firstRunAnswers().mods : [], result_total: 999 }) };
+        const { error, requests } = await run(MARKED, shortTotal);
+        assert.equal(error, null);
+        assert.equal(requests.length, 2);
+
+        const endless = { mods: () => json({ data: [unacceptedMod(1)], result_total: 1e6 }) };
+        const stopped = await run(MARKED, endless);
+        assert.ok(stopped.error instanceof UpdateStopped);
+        assert.equal(stopped.error.message, `/me/mods couldn't be read: GET /me/mods: more than ${MOST_PAGES} pages of ${PAGE_LIMIT}.`);
+        assert.deepEqual([stopped.requests.length, stopped.writes.length, stopped.after], [MOST_PAGES, 0, MARKED]);
+    });
+
+    test("a mod missing from /me/mods fails the run, naming it, and writes nothing", async () => {
+        const { error, writes, after } = await run(MARKED, without(firstRunAnswers(), IDS.runic));
+        assert.ok(error instanceof UpdateStopped);
+        assert.equal(error.message, "Runic Attunement Helper: mod 6517669 isn't in /me/mods, which listed 6 mods.");
+        assert.deepEqual([writes.length, after], [0, MARKED]);
+        assert.match(reasonRowOf(error.summary, "Runic Attunement Helper"), /\| 200 \| none \| none \| none \| none \| none \| \*\*failed\*\*: mod 6517669 isn't in \/me\/mods/);
+    });
+});
+
 describe("why each mod is live or not", () => {
-    const statusOf = (answer, extra = {}) =>
-        readModStatus({ row: MES_ROW, apiKey: API_KEY, fetchFunction: fakeModio({ [IDS.mes]: answer, ...extra }).fetchFunction, timeoutMs: 200 });
+    const statusOf = async (mod, files = {}) => {
+        const fake = fakeModio({ mods: [mod], files });
+        const { results } = await readStatuses({ rows: [MES_ROW], token: TOKEN, fetchFunction: fake.fetchFunction, timeoutMs: 200 });
+        return { ...results[0], requests: fake.requests };
+    };
 
     test("live means accepted, public and with a live file, and says which file", async () => {
         const status = await statusOf(liveMod({ id: IDS.mes, nameId: "menu-entry-swapper", file: { id: 9, version: "1.1.0" } }));
@@ -284,6 +351,7 @@ describe("why each mod is live or not", () => {
             platforms: ["windows", "mac", "linux"].map((platform) => ({ platform, status: null, modfile_live: 9 })),
             modfile: { id: 9, version: "1.1.0" },
         });
+        assert.equal(status.requests.length, 1, "no /me/files read when the live file is the modfile");
     });
 
     test("not live only comes from a 200 that says so, with the rule that decided it", async () => {
@@ -295,24 +363,13 @@ describe("why each mod is live or not", () => {
                 "accepted and public, but no live file on windows, mac or linux, and no modfile",
             ],
         ];
-        for (const [answer, rule] of cases) {
-            const status = await statusOf(answer);
+        for (const [mod, rule] of cases) {
+            const status = await statusOf(mod);
             assert.deepEqual([status.state, status.rule, status.details.httpStatus], ["not live", rule, 200]);
         }
     });
 
-    test("a 403 or 404 fails, whatever its error_ref, and never counts as not live", async () => {
-        for (const [code, ref] of [[404, 15022], [403, 15011], [403, 15024], [404, 15023], [404, 14001], [403, null]]) {
-            const answer = () => (ref === null ? new Response("", { status: code }) : modioError(code, ref, "No."));
-            const status = await statusOf(answer);
-            assert.equal(status.state, "failed", `${code} ${ref}`);
-            assert.equal(status.details.httpStatus, code);
-            assert.equal(status.details.errorRef, ref);
-            assert.equal(status.rule, ref === null ? `mod.io answered ${code}` : `mod.io answered ${code}, error_ref ${ref}: No.`);
-        }
-    });
-
-    test("the version comes from the file live on Windows, Mac and Linux, never source", async () => {
+    test("the version comes from the file live on Windows, Mac and Linux, read from /me/files, never source", async () => {
         const mod = liveMod({
             id: IDS.mes,
             nameId: "menu-entry-swapper",
@@ -323,8 +380,14 @@ describe("why each mod is live or not", () => {
             ],
         });
         assert.deepEqual(liveFilesOf(mod).ids, [10]);
-        const status = await statusOf(mod, { "file 10": { id: 10, version: "1.1.0" } });
+        const older = Array.from({ length: 120 }, (_, index) => ({ id: 1000 + index, mod_id: IDS.mes, version: "0.0.1" }));
+        const files = { [IDS.mes]: [...older, { id: 10, mod_id: IDS.mes, version: "1.1.0" }, { id: 20, mod_id: IDS.mes, version: "1.2.0" }] };
+        const status = await statusOf(mod, files);
         assert.equal(status.version, "1.1.0", "the uploaded but unapproved 1.2.0 isn't shown");
+        assert.deepEqual(
+            status.requests.slice(1).map((each) => each.url),
+            [0, 100].map((offset) => `${MODIO_HOST}/me/files?mod_id=${IDS.mes}&_limit=${PAGE_LIMIT}&_offset=${offset}`),
+        );
     });
 
     test("with no Windows, Mac or Linux entry it falls back to the mod's modfile, and says so", async () => {
@@ -345,15 +408,21 @@ describe("why each mod is live or not", () => {
                 { platform: "linux", modfile_live: 11 },
             ],
         });
-        assert.equal((await statusOf(mod, { "file 12": { id: 12, version: "1.9.0" } })).version, "1.9.0");
+        const status = await statusOf(mod, { [IDS.mes]: [{ id: 12, mod_id: IDS.mes, version: "1.9.0" }] });
+        assert.equal(status.version, "1.9.0");
     });
 
-    test("a live file that can't be read, or no profile_url, fails", async () => {
+    test("a live file that isn't in /me/files, or /me/files failing, or no profile_url, fails", async () => {
         const mod = liveMod({ id: IDS.mes, nameId: "m", file: { id: 11, version: "1.0.0" }, platforms: [{ platform: "windows", modfile_live: 12 }] });
-        const unreadable = await statusOf(mod, { "file 12": () => modioError(404, 15010, "Gone.") });
-        assert.deepEqual([unreadable.state, unreadable.rule], ["failed", "the live file 12 couldn't be read: mod.io answered 404, error_ref 15010: Gone."]);
+        const missing = await statusOf(mod, { [IDS.mes]: [{ id: 11, mod_id: IDS.mes, version: "1.0.0" }] });
+        assert.deepEqual([missing.state, missing.rule], ["failed", "the live file 12 isn't in /me/files for mod 6402302"]);
+        const refused = await statusOf(mod, { [IDS.mes]: () => modioError(403, 15024, "No.") });
+        assert.deepEqual(
+            [refused.state, refused.rule],
+            ["failed", "the live file 12 couldn't be read: GET /me/files: mod.io answered 403, error_ref 15024: No."],
+        );
         const noPage = await statusOf({ ...liveMod({ id: IDS.mes, nameId: "m" }), profile_url: undefined });
-        assert.deepEqual([noPage.state, noPage.rule], ["failed", "accepted, public and with a live file, but mod.io's answer has no profile_url to link"]);
+        assert.deepEqual([noPage.state, noPage.rule], ["failed", "accepted, public and with a live file, but its entry in /me/mods has no profile_url to link"]);
     });
 
     test("a live row on the libraries table keeps its GitHub link on the name", () => {
@@ -373,6 +442,7 @@ describe("the reasons in the run summary", () => {
         const { outcome } = await run(MARKED, firstRunAnswers());
         const table = outcome.summary.filter((line) => line.startsWith("| "));
         assert.equal(table[0], "| Mod | HTTP | error_ref | status | visible | platforms | modfile | Decision |");
+        assert.equal(table.length, 2 + ROWS.length, "a row for each of the six and nothing else");
         for (const row of ROWS) {
             assert.ok(reasonRowOf(outcome.summary, row.name), `a reason for ${row.name}`);
         }
@@ -390,32 +460,35 @@ describe("the reasons in the run summary", () => {
         assert.match(reasonRowOf(outcome.summary, "rsprite"), /\*\*not live\*\*: accepted and public, but no live file/);
     });
 
-    test("a failed read still explains every mod, the failed one included", async () => {
-        const { error } = await run(MARKED, { ...firstRunAnswers(), [IDS.skills]: () => modioError(403, 15024, "No permission.") });
+    test("when /me/mods is refused, every mod still gets a row with the status and error_ref, and the run says it once", async () => {
+        const refused = { mods: () => modioError(403, 15024, "The plugin ID you have included in your request could not be found.") };
+        const { error, writes } = await run(MARKED, refused);
         assert.ok(error instanceof UpdateStopped);
+        assert.equal(
+            error.message,
+            "/me/mods couldn't be read: GET /me/mods: mod.io answered 403, error_ref 15024: The plugin ID you have included in your request could not be found.",
+        );
         for (const row of ROWS) {
-            assert.ok(reasonRowOf(error.summary, row.name), `a reason for ${row.name}`);
+            assert.match(reasonRowOf(error.summary, row.name), /\| 403 \| 15024 \| none \| none \| none \| none \| \*\*failed\*\*: GET \/me\/mods: mod\.io answered 403/);
         }
-        assert.match(reasonRowOf(error.summary, "Skills Calculator"), /\| 403 \| 15024 \| none \| none \| none \| none \| \*\*failed\*\*: mod\.io answered 403, error_ref 15024: No permission\. \|$/);
+        assert.equal(error.summary.filter((line) => line.startsWith("- ")).length, 1);
+        assert.equal(writes.length, 0);
     });
 
-    test("the key, and the address with the key, never appear", async () => {
-        const echo = () => modioError(401, 11000, `Invalid api key ${API_KEY} for ${MODIO_HOST}/games/13295/mods/1?api_key=${API_KEY}`);
-        const { error } = await run(MARKED, { ...firstRunAnswers(), [IDS.farming]: echo });
+    test("the token, and a bearer header echoed back, never appear", async () => {
+        const echo = () => modioError(401, 11000, `Invalid token ${TOKEN}, sent as Authorization: Bearer ${TOKEN}`);
+        const { error } = await run(MARKED, { mods: echo });
         const everything = `${error.message}\n${error.summary.join("\n")}`;
-        assert.doesNotMatch(everything, new RegExp(API_KEY));
-        assert.match(everything, /api_key=\*\*\*/);
+        assert.doesNotMatch(everything, new RegExp(TOKEN));
+        assert.match(everything, /Bearer \*\*\*/);
         const { outcome } = await run(MARKED, firstRunAnswers());
-        assert.doesNotMatch(outcome.summary.join("\n"), /api_key|test-api-key/);
+        assert.doesNotMatch(outcome.summary.join("\n"), new RegExp(`${TOKEN}|Bearer`));
     });
 
-    test("hiding the key never mangles ordinary words, even with a very short key", async () => {
+    test("hiding the token never mangles ordinary words, even with a very short token", async () => {
         const answers = firstRunAnswers();
-        const fetchFunction = async (url) => {
-            const id = Number(/\/mods\/(\d+)$/.exec(new URL(url).pathname)[1]);
-            return json(answers[id]);
-        };
-        const { outcome } = await run(MARKED, answers, { apiKey: "k", fetchFunction, dryRun: true });
+        const fake = fakeModio(answers, { token: "k" });
+        const { outcome } = await run(MARKED, answers, { token: "k", fetchFunction: fake.fetchFunction, dryRun: true });
         const summary = outcome.summary.join("\n");
         assert.match(summary, /\| Skills Calculator \(6486413\) \|/);
         assert.match(summary, /pick your left click and shift click/);
@@ -423,7 +496,7 @@ describe("the reasons in the run summary", () => {
 });
 
 describe("never taking a live plugin off the page", () => {
-    const mesNotLive = (answer) => ({ ...firstRunAnswers(), [IDS.mes]: answer });
+    const mesNotLive = (mod) => replacing(firstRunAnswers(), IDS.mes, mod);
 
     test("which rows the page shows as live: a Plugin Hub link, or the hand written Plugin Hub", () => {
         assert.deepEqual([...liveNamesOnPage(MARKED)], ["Menu Entry Swapper"]);
@@ -435,11 +508,11 @@ describe("never taking a live plugin off the page", () => {
 
     test("Menu Entry Swapper live on the page and a read that says not live fails, names it and the reason, and writes nothing", async () => {
         for (const readme of [MARKED, FIRST_RUN, FIRST_RUN.replace(/\n/g, "\r\n")]) {
-            for (const [answer, reason] of [
+            for (const [mod, reason] of [
                 [unacceptedMod(IDS.mes), "status is 0, and only 1 (accepted) can be live"],
                 [{ ...liveMod({ id: IDS.mes, nameId: "m" }), visible: 0 }, "visible is 0, and only 1 (public) can be live"],
             ]) {
-                const { error, writes, after } = await run(readme, mesNotLive(answer));
+                const { error, writes, after } = await run(readme, mesNotLive(mod));
                 assert.ok(error instanceof UpdateStopped);
                 assert.equal(
                     error.message,
@@ -450,6 +523,13 @@ describe("never taking a live plugin off the page", () => {
                 assert.ok(error.summary.includes("**Stopped.** profile/README.md was left as it was:"));
             }
         }
+    });
+
+    test("Menu Entry Swapper missing from /me/mods fails too, and writes nothing", async () => {
+        const { error, writes, after } = await run(FIRST_RUN, without(firstRunAnswers(), IDS.mes));
+        assert.ok(error instanceof UpdateStopped);
+        assert.match(error.message, /^Menu Entry Swapper: mod 6402302 isn't in \/me\/mods/);
+        assert.deepEqual([writes.length, after], [0, FIRST_RUN]);
     });
 
     test("once it's been taken off by hand, the same read goes through", async () => {
@@ -483,7 +563,7 @@ describe("a dry run", () => {
     });
 
     test("a downgrade still fails it, with the diff it refused, and writes nothing", async () => {
-        const { error, writes, after } = await run(FIRST_RUN, { ...firstRunAnswers(), [IDS.mes]: unacceptedMod(IDS.mes) }, { dryRun: true });
+        const { error, writes, after } = await run(FIRST_RUN, replacing(firstRunAnswers(), IDS.mes, unacceptedMod(IDS.mes)), { dryRun: true });
         assert.ok(error instanceof UpdateStopped);
         assert.match(error.summary.join("\n"), /^- \| Menu Entry Swapper .*\[Plugin Hub\]/m);
         assert.deepEqual([writes.length, after], [0, FIRST_RUN]);
@@ -492,34 +572,42 @@ describe("a dry run", () => {
 
 describe("when mod.io fails", () => {
     const failures = {
+        "a 403, as the dry run saw": () => modioError(403, 15024, "The plugin ID you have included in your request could not be found."),
+        "a 403 with another error_ref": () => modioError(403, 15011, "No."),
+        "a 404": () => modioError(404, 15022, "The requested mod could not be found."),
+        "a bare 403": () => new Response("", { status: 403 }),
+        "a refused token": () => modioError(401, 11000, "Invalid token."),
         "a server error": () => new Response("", { status: 503 }),
-        "a refused key": () => modioError(401, 11000, "Invalid api key."),
         "a rate limit": () => new Response("", { status: 429, headers: { "retry-after": "60" } }),
-        "a 403 about the mod": () => modioError(403, 15024, "You do not have the required permissions to access this resource."),
-        "a 404 about the mod": () => modioError(404, 15022, "The requested mod could not be found."),
-        "a 404 about the game": () => modioError(404, 14001, "The requested game could not be found."),
         "a network failure": () => Promise.reject(new TypeError("fetch failed")),
         "a timeout": hangsUntilAborted,
         "an answer that isn't JSON": () => new Response("<html>maintenance</html>", { status: 200 }),
-        "an answer with no status": () => json({ id: IDS.skills }),
+        "an answer with no data list": () => json({ result_total: 6 }),
+        "an answer with no result_total": () => json({ data: [] }),
     };
 
     for (const [name, answer] of Object.entries(failures)) {
-        test(`${name} for any one mod fails the run and leaves the README as it was`, async () => {
+        test(`${name} on /me/mods fails the run and leaves the README as it was`, async () => {
             const readme = FIRST_RUN.replace(/\n/g, "\r\n");
-            const { error, writes, after } = await run(readme, { ...firstRunAnswers(), [IDS.skills]: answer });
+            const { error, writes, after } = await run(readme, { mods: answer });
             assert.ok(error instanceof UpdateStopped, String(error));
-            assert.match(error.message, /^Skills Calculator: /);
+            assert.match(error.message, /^\/me\/mods couldn't be read: GET \/me\/mods: /);
             assert.deepEqual([writes.length, after], [0, readme]);
         });
     }
 
-    test("no API key fails before mod.io is asked", async () => {
-        const fake = fakeModio(firstRunAnswers());
-        const { error, writes } = await run(FIRST_RUN, firstRunAnswers(), { apiKey: "", fetchFunction: fake.fetchFunction });
+    test("one mod's entry with no status fails the run, naming it", async () => {
+        const answers = replacing(firstRunAnswers(), IDS.skills, { id: IDS.skills });
+        const { error, writes } = await run(FIRST_RUN, answers);
+        assert.equal(error.message, "Skills Calculator: its entry in /me/mods has no status or visible.");
+        assert.equal(writes.length, 0);
+    });
+
+    test("no access token fails before mod.io is asked", async () => {
+        const { error, writes, requests } = await run(FIRST_RUN, firstRunAnswers(), { token: "" });
         assert.ok(error instanceof UpdateStopped);
-        assert.match(error.message, /MODIO_API_KEY isn't set/);
-        assert.deepEqual([fake.requests.length, writes.length], [0, 0]);
+        assert.equal(error.message, "MODIO_ACCESS_TOKEN isn't set, so mod.io can't be read.");
+        assert.deepEqual([requests.length, writes.length], [0, 0]);
     });
 });
 
