@@ -1,0 +1,45 @@
+[
+    {
+        "table": "plugins",
+        "name": "Menu Entry Swapper",
+        "modId": 6402302,
+        "description": "Reorder, hide and recolour your right click menus, and pick your left click and shift click",
+        "notLive": "Coming soon"
+    },
+    {
+        "table": "plugins",
+        "name": "Farming Timer",
+        "modId": 6481301,
+        "description": "Tracks your farming patches and Player Owned Farm animals, with teleports for your farm run",
+        "notLive": "Coming soon"
+    },
+    {
+        "table": "plugins",
+        "name": "Runic Attunement Helper",
+        "modId": 6517669,
+        "description": "Shows which runecrafting trips and consumables earn you the most",
+        "notLive": "Coming soon"
+    },
+    {
+        "table": "plugins",
+        "name": "Fashionscape",
+        "modId": 6486430,
+        "description": "Pick a colour and find every wearable item that matches it",
+        "notLive": "Coming soon"
+    },
+    {
+        "table": "plugins",
+        "name": "Skills Calculator",
+        "modId": 6486413,
+        "description": "Plans your route to a target level and tracks your XP as you train",
+        "notLive": "In development"
+    },
+    {
+        "table": "libraries",
+        "name": "rsprite",
+        "link": "https://github.com/sereselene/rsprite",
+        "modId": 6486459,
+        "description": "Find and draw game sprites by name in your own plugins",
+        "notLive": "Coming soon to the Plugin Hub"
+    }
+]

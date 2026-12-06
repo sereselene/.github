@@ -1,0 +1,53 @@
+name: Update plugin versions
+
+on:
+    schedule:
+        - cron: "23 5 * * *"
+    workflow_dispatch:
+
+permissions:
+    contents: write
+
+concurrency:
+    group: update-plugins
+    cancel-in-progress: false
+
+defaults:
+    run:
+        shell: bash
+
+jobs:
+    update:
+        name: Update the plugin tables from mod.io
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+
+        steps:
+            - name: Check out the repository
+              uses: actions/checkout@v7
+
+            - name: Set up Node
+              uses: actions/setup-node@v7
+              with:
+                  node-version: 24
+
+            - name: Run the tests
+              run: node --test scripts/tests/*.test.mjs
+
+            - name: Read mod.io and rewrite the tables
+              env:
+                  MODIO_API_KEY: ${{ secrets.MODIO_API_KEY }}
+              run: node scripts/update-plugins.mjs
+
+            - name: Commit the README if it changed
+              run: |
+                  if git diff --quiet -- profile/README.md; then
+                    echo "profile/README.md didn't change, so there's nothing to commit."
+                    exit 0
+                  fi
+                  git config user.name "github-actions[bot]"
+                  git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                  git add profile/README.md
+                  git commit -m "chore(profile): update plugin versions"
+                  git push
+                  echo "Committed the new plugin versions." >> "$GITHUB_STEP_SUMMARY"

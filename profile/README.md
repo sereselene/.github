@@ -6,6 +6,8 @@ Install guides and docs are on **[sereselene.dev](https://sereselene.dev)**.
 
 ## Plugins
 
+<!-- plugins:start -->
+
 | Plugin | What it does | Get it |
 | --- | --- | --- |
 | Menu Entry Swapper | Reorder, hide and recolour your right click menus, and pick your left click and shift click | Plugin Hub |
@@ -14,11 +16,17 @@ Install guides and docs are on **[sereselene.dev](https://sereselene.dev)**.
 | Fashionscape | Pick a colour and find every wearable item that matches it | Coming soon |
 | Skills Calculator | Plans your route to a target level and tracks your XP as you train | In development |
 
+<!-- plugins:end -->
+
 ## For plugin developers
+
+<!-- libraries:start -->
 
 | Library | What it does | Get it |
 | --- | --- | --- |
 | [rsprite](https://github.com/sereselene/rsprite) | Find and draw game sprites by name in your own plugins | Coming soon to the Plugin Hub |
+
+<!-- libraries:end -->
 
 ## Bugs and ideas
 
