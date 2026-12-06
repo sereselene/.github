@@ -6,22 +6,41 @@
 // MODIO_ACCESS_TOKEN, sent as a bearer token: one paged GET /me/mods, and
 // GET /me/files for a mod only when its live file isn't its modfile.
 //
-// It stops, and writes nothing, when mod.io can't be read, when a mod isn't in
-// /me/mods, or when a plugin shown as on the Plugin Hub would come off the
-// page. Taking a plugin off the page is a hand edit only. With --dry-run it
-// shows what it would write and writes nothing.
+// The Next column comes from the prereleases of a private repository, named
+// by the repository variable RS3_PLUGINS_REPO and read with
+// RS3_PLUGINS_READ_TOKEN: only the state in each prerelease's status block is
+// used. Nothing from that repository is linked or copied to the page, only
+// "coming soon" and "in review" are ever shown, and no other state is ever put
+// in a message or the run summary.
+//
+// It stops, and writes nothing, when mod.io or GitHub can't be read, when a
+// mod isn't in /me/mods, or when a plugin shown as on the Plugin Hub would
+// come off the page. Taking a plugin off the page is a hand edit only. With
+// --dry-run it shows what it would write and writes nothing.
 
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // The API host for the mod.io user who owns the plugins. A personal access
-// token is read on its own user's host; rs3-plugins reads the same one.
+// token is read on its own user's host.
 export const MODIO_HOST = "https://u-62392260.modapi.io/v1";
 export const PAGE_LIMIT = 100;
 export const MOST_PAGES = 10;
 export const PLATFORMS = Object.freeze(["windows", "mac", "linux"]);
 export const TIMEOUT_MS = 15000;
+
+// The releases are read from GITHUB_API/repos/<owner>/<name>/releases, with
+// owner/name from RS3_PLUGINS_REPO. Neither is ever put in a message.
+export const GITHUB_API = "https://api.github.com";
+const REPO_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/;
+export const isRepoName = (value) => typeof value === "string" && REPO_PATTERN.test(value);
+export const RELEASES_PER_PAGE = 100;
+export const MOST_RELEASE_PAGES = 10;
+
+// The only states the page ever shows, and their wording after the version.
+const NEXT_WORDING = Object.freeze({ "awaiting-upload": "coming soon", "in-review": "in review" });
+const SLUG_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 
 export const TABLES = Object.freeze({
     plugins: { marker: "plugins", heading: "Plugin" },
@@ -64,6 +83,13 @@ export const parseRows = (text) => {
         if (row.link !== undefined && !/^https:\/\/\S+$/.test(row.link)) {
             throw new ReadmeError(`${where} has a link that isn't an https address.`);
         }
+        if (row.slug !== undefined && (typeof row.slug !== "string" || !SLUG_PATTERN.test(row.slug))) {
+            throw new ReadmeError(`${where} has a slug that isn't a folder name of lower case words joined by single dashes.`);
+        }
+    }
+    const slugs = rows.filter((row) => row.slug !== undefined).map((row) => row.slug);
+    if (new Set(slugs).size !== slugs.length) {
+        throw new ReadmeError("Two rows of data/plugins.json share a slug.");
     }
     return rows;
 };
@@ -248,10 +274,88 @@ export const readStatuses = async ({ rows, token, fetchFunction = fetch, timeout
     return { results, listingProblem: listing.items === null ? sentence(`/me/mods couldn't be read: ${listing.why}`) : null };
 };
 
+const TAG_PATTERN = /^(?<slug>[^/]+)\/v(?<version>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$/;
+const STATUS_BLOCK = /<!-- modio-status:start ([a-z]+(?:-[a-z]+)*) -->\r?\n[\s\S]*?\r?\n<!-- modio-status:end -->/;
+
+// The state named in a release body's status block, and nothing else from it.
+export const releaseStateOf = (body) => (typeof body === "string" ? (STATUS_BLOCK.exec(body)?.[1] ?? null) : null);
+
+// Every page of the repository's releases. Never throws: releases is the
+// whole list, or null with why it stopped. The address is never put in a
+// message.
+export const readReleases = async ({ repo, token, fetchFunction = fetch, timeoutMs = TIMEOUT_MS }) => {
+    const releases = [];
+    for (let page = 1; page <= MOST_RELEASE_PAGES; page += 1) {
+        let response;
+        try {
+            response = await fetchFunction(
+                `${GITHUB_API}/repos/${repo}/releases?${new URLSearchParams({ per_page: String(RELEASES_PER_PAGE), page: String(page) })}`,
+                {
+                    method: "GET",
+                    headers: {
+                        Authorization: `Bearer ${token}`,
+                        Accept: "application/vnd.github+json",
+                        "X-GitHub-Api-Version": "2022-11-28",
+                        "User-Agent": "sereselene-profile",
+                    },
+                    signal: AbortSignal.timeout(timeoutMs),
+                },
+            );
+        } catch (error) {
+            const why = error?.name === "TimeoutError" ? `GitHub didn't answer within ${timeoutMs / 1000} seconds` : "the request to GitHub failed";
+            return { releases: null, httpStatus: null, why };
+        }
+        let body = null;
+        try {
+            body = await response.json();
+        } catch {
+            body = null;
+        }
+        if (response.status !== 200) {
+            const message = typeof body?.message === "string" ? `: ${body.message}` : "";
+            return { releases: null, httpStatus: response.status, why: `GitHub answered ${response.status}${message}` };
+        }
+        if (!Array.isArray(body)) {
+            return { releases: null, httpStatus: 200, why: "GitHub answered 200 without a list of releases" };
+        }
+        releases.push(...body);
+        if (body.length < RELEASES_PER_PAGE) {
+            return { releases, httpStatus: 200, why: null };
+        }
+    }
+    return { releases: null, httpStatus: 200, why: `more than ${MOST_RELEASE_PAGES} pages of ${RELEASES_PER_PAGE} releases` };
+};
+
+// What's coming next for one row: the highest prerelease above the version
+// live on mod.io. Next only says "coming soon" or "in review"; every other
+// state, or none, leaves it blank. The state itself never leaves here.
+export const nextFor = ({ row, status, releases }) => {
+    if (row.slug === undefined) {
+        return { next: null };
+    }
+    const liveVersion = status.state === "live" ? status.version : null;
+    const pending = releases
+        .filter((release) => isObject(release) && release.prerelease === true && release.draft !== true)
+        .map((release) => ({ match: TAG_PATTERN.exec(typeof release.tag_name === "string" ? release.tag_name : ""), release }))
+        .filter(({ match }) => match !== null && match.groups.slug === row.slug)
+        .map(({ match, release }) => ({ version: match.groups.version, state: releaseStateOf(release.body) }))
+        .filter((each) => liveVersion === null || compareVersions(each.version, liveVersion) > 0)
+        .sort((a, b) => compareVersions(b.version, a.version));
+    if (pending.length === 0) {
+        return { next: null };
+    }
+    const [highest] = pending;
+    const shown = highest.state !== null && Object.hasOwn(NEXT_WORDING, highest.state);
+    return { next: shown ? `${highest.version} ${NEXT_WORDING[highest.state]}` : null };
+};
+
+// The reasons table's GitHub cell: what the page shows, and never why not.
+export const githubCellOf = (next) => (next === null ? "hidden" : `shown: ${next}`);
+
 const cell = (text) => String(text).replace(/\|/g, "\\|").replace(/\s+/g, " ").trim();
 
 export const renderTable = (table, rows, statuses) => {
-    const lines = [`| ${TABLES[table].heading} | What it does | Version | Get it |`, "| --- | --- | --- | --- |"];
+    const lines = [`| ${TABLES[table].heading} | What it does | Version | Next | Get it |`, "| --- | --- | --- | --- | --- |"];
     for (const row of rows.filter((each) => each.table === table)) {
         const status = statuses.get(row.modId);
         if (status === undefined) {
@@ -260,8 +364,9 @@ export const renderTable = (table, rows, statuses) => {
         const live = status.state === "live";
         const name = row.link ? `[${cell(row.name)}](${row.link})` : cell(row.name);
         const version = live ? cell(status.version) : "";
+        const next = typeof status.next === "string" ? cell(status.next) : "";
         const getIt = live ? `[Plugin Hub](${status.url})` : cell(row.notLive);
-        lines.push(`| ${name} | ${cell(row.description)} | ${version} | ${getIt} |`);
+        lines.push(`| ${name} | ${cell(row.description)} | ${version} | ${next} | ${getIt} |`);
     }
     return lines;
 };
@@ -384,9 +489,9 @@ const describePlatforms = (platforms) =>
               .join("; ");
 
 export const reasonLines = (results) => [
-    "| Mod | HTTP | error_ref | status | visible | platforms | modfile | Decision |",
-    "| --- | --- | --- | --- | --- | --- | --- | --- |",
-    ...results.map(({ name, modId, state, rule, details }) =>
+    "| Mod | HTTP | error_ref | status | visible | platforms | modfile | Decision | GitHub |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ...results.map(({ name, modId, state, rule, details, github }) =>
         [
             `${name} (${modId})`,
             details.httpStatus ?? "no answer",
@@ -396,6 +501,7 @@ export const reasonLines = (results) => [
             describePlatforms(details.platforms),
             details.modfile === null ? "none" : `${details.modfile.id ?? "no id"}, version ${details.modfile.version ?? "none"}`,
             `**${state}**: ${rule}`,
+            github ?? "not read",
         ]
             .map(cell)
             .reduce((line, each) => `${line} ${each} |`, "|"),
@@ -405,34 +511,59 @@ export const reasonLines = (results) => [
 export const updatePlugins = async ({
     readmePath = README_PATH,
     dataPath = DATA_PATH,
-    token,
+    modioToken,
+    githubToken,
+    releasesRepo,
     fetchFunction = fetch,
     timeoutMs = TIMEOUT_MS,
     writeFile = writeFileSync,
     dryRun = false,
 }) => {
     const title = dryRun ? "### Plugin versions, dry run" : "### Plugin versions";
-    if (typeof token !== "string" || token.trim() === "") {
-        const message = "MODIO_ACCESS_TOKEN isn't set, so mod.io can't be read.";
+    for (const [token, message] of [
+        [modioToken, "MODIO_ACCESS_TOKEN isn't set, so mod.io can't be read."],
+        [githubToken, "RS3_PLUGINS_READ_TOKEN isn't set, so the releases on GitHub can't be read."],
+    ]) {
+        if (typeof token !== "string" || token.trim() === "") {
+            throw new UpdateStopped(message, [title, "", `**Stopped.** ${message} profile/README.md was left as it was.`]);
+        }
+    }
+    // The value itself is never repeated, set or not.
+    if (!isRepoName(releasesRepo)) {
+        const message =
+            typeof releasesRepo === "string" && releasesRepo.trim() !== ""
+                ? "RS3_PLUGINS_REPO isn't in the form owner/name, so the releases on GitHub can't be read."
+                : "RS3_PLUGINS_REPO isn't set, so the releases on GitHub can't be read.";
         throw new UpdateStopped(message, [title, "", `**Stopped.** ${message} profile/README.md was left as it was.`]);
     }
-    // Any bearer value is hidden, and so is the token itself wherever else it
-    // appears. Personal access tokens are long, so one can't match ordinary
-    // words; a very short one is only hidden after "Bearer".
-    const hideToken = (line) => {
-        const withoutBearer = line.replace(/Bearer\s+[^\s|"'`)]+/gi, "Bearer ***");
-        return token.length >= 8 ? withoutBearer.split(token).join("***") : withoutBearer;
-    };
+    // Any bearer value is hidden, and so is each token, and the private
+    // repository's owner/name, wherever else it appears. Real tokens are long,
+    // so one can't match ordinary words; a very short one is only hidden after
+    // "Bearer".
+    const secrets = [modioToken, githubToken].filter((each) => each.length >= 8).concat(releasesRepo);
+    const hideToken = (line) =>
+        secrets.reduce((text, secret) => text.split(secret).join("***"), line.replace(/Bearer\s+[^\s|"'`)]+/gi, "Bearer ***"));
     const rows = parseRows(readFileSync(dataPath, "utf8"));
     const readme = readFileSync(readmePath, "utf8");
     const liveOnPage = liveNamesOnPage(readme);
 
-    const { results, listingProblem } = await readStatuses({ rows, token, fetchFunction, timeoutMs });
+    const read = await readStatuses({ rows, token: modioToken, fetchFunction, timeoutMs });
+    const listingProblem = read.listingProblem;
+    const releaseRead = await readReleases({ repo: releasesRepo, token: githubToken, fetchFunction, timeoutMs });
+    const rowOf = new Map(rows.map((row) => [row.modId, row]));
+    const results = read.results.map((each) => {
+        if (releaseRead.releases === null) {
+            return { ...each, next: null, github: "not read" };
+        }
+        const { next } = nextFor({ row: rowOf.get(each.modId), status: each, releases: releaseRead.releases });
+        return { ...each, next, github: githubCellOf(next) };
+    });
 
     const problems = [
         ...(listingProblem === null
             ? results.filter((each) => each.state === "failed").map((each) => sentence(`${each.name}: ${each.rule}`))
             : [listingProblem]),
+        ...(releaseRead.releases === null ? [sentence(`The releases on GitHub couldn't be read: ${releaseRead.why}`)] : []),
         ...results
             .filter((each) => each.state === "not live" && liveOnPage.has(each.name))
             .map(
@@ -443,7 +574,7 @@ export const updatePlugins = async ({
     ];
 
     const summary = [title, "", ...reasonLines(results), ""];
-    const canRender = results.every((each) => each.state !== "failed");
+    const canRender = results.every((each) => each.state !== "failed") && releaseRead.releases !== null;
     const updated = canRender
         ? renderReadme({ readme, rows, statuses: new Map(results.map((each) => [each.modId, each])) })
         : null;
@@ -451,7 +582,7 @@ export const updatePlugins = async ({
 
     if (dryRun) {
         if (updated === null) {
-            summary.push("A mod couldn't be read, so there's no README to show.", "");
+            summary.push("mod.io or GitHub couldn't be read, so there's no README to show.", "");
         } else if (!changed) {
             summary.push("The README would stay as it is.", "");
         } else {
@@ -486,7 +617,12 @@ const writeSummary = (lines) => {
 
 if (isRunDirectly()) {
     const dryRun = process.argv.slice(2).includes("--dry-run");
-    updatePlugins({ token: process.env.MODIO_ACCESS_TOKEN, dryRun })
+    updatePlugins({
+        modioToken: process.env.MODIO_ACCESS_TOKEN,
+        githubToken: process.env.RS3_PLUGINS_READ_TOKEN,
+        releasesRepo: process.env.RS3_PLUGINS_REPO,
+        dryRun,
+    })
         .then(({ summary }) => writeSummary(summary))
         .catch((error) => {
             process.exitCode = 1;

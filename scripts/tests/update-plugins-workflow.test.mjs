@@ -35,14 +35,33 @@ describe("the update plugins workflow", () => {
         assert.equal(workflow.match(/^\s+[a-z-]+: (read|write)$/gm).length, 1);
     });
 
-    test("the access token reaches the script step and nothing else, and is the only mod.io secret", () => {
-        assert.equal(workflow.match(/MODIO_ACCESS_TOKEN/g).length, 2);
-        assert.match(stepNamed("Read mod.io and rewrite the tables"), /^ {18}MODIO_ACCESS_TOKEN: \$\{\{ secrets\.MODIO_ACCESS_TOKEN \}\}$/m);
-        for (const text of [workflow, readFileSync(join(root, "scripts", "update-plugins.mjs"), "utf8")]) {
-            const secrets = [...text.matchAll(/(?:secrets|process\.env)\.(MODIO_[A-Z_]+)/g)].map((each) => each[1]);
-            assert.deepEqual([...new Set(secrets)], ["MODIO_ACCESS_TOKEN"]);
+    test("the two read tokens and the repository name reach the script step and nothing else, and are the only secrets", () => {
+        const script = readFileSync(join(root, "scripts", "update-plugins.mjs"), "utf8");
+        for (const name of ["MODIO_ACCESS_TOKEN", "RS3_PLUGINS_READ_TOKEN"]) {
+            assert.equal(workflow.match(new RegExp(name, "g")).length, 2, name);
+            assert.match(stepNamed("Read mod.io and rewrite the tables"), new RegExp(`^ {18}${name}: \\$\\{\\{ secrets\\.${name} \\}\\}$`, "m"));
+        }
+        assert.match(
+            stepNamed("Read mod.io and rewrite the tables"),
+            / {18}MODIO_ACCESS_TOKEN: [^\n]+\n {18}RS3_PLUGINS_READ_TOKEN: [^\n]+\n/,
+            "next to each other",
+        );
+        const secrets = [...workflow.matchAll(/secrets\.([A-Z0-9_]+)/g)].map((each) => each[1]);
+        assert.deepEqual([...new Set(secrets)].sort(), ["MODIO_ACCESS_TOKEN", "RS3_PLUGINS_READ_TOKEN", "RS3_PLUGINS_REPO"]);
+        const read = [...script.matchAll(/process\.env\.([A-Z0-9_]+)/g)].map((each) => each[1]);
+        assert.deepEqual([...new Set(read)].sort(), ["GITHUB_STEP_SUMMARY", "MODIO_ACCESS_TOKEN", "RS3_PLUGINS_READ_TOKEN", "RS3_PLUGINS_REPO"]);
+        for (const text of [workflow, script]) {
             assert.doesNotMatch(text, /api_key/);
         }
+    });
+
+    test("the private repository's name comes from the RS3_PLUGINS_REPO secret, on the script step only, and the workflow has no variables", () => {
+        assert.equal(workflow.match(/RS3_PLUGINS_REPO/g).length, 2);
+        assert.match(
+            stepNamed("Read mod.io and rewrite the tables"),
+            / {18}RS3_PLUGINS_READ_TOKEN: [^\n]+\n {18}RS3_PLUGINS_REPO: \$\{\{ secrets\.RS3_PLUGINS_REPO \}\}\n/,
+        );
+        assert.doesNotMatch(workflow, /\bvars\./);
     });
 
     test("it uses the Node 24 versions of the actions, and Node 24", () => {

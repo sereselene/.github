@@ -2,6 +2,7 @@
     {
         "table": "plugins",
         "name": "Menu Entry Swapper",
+        "slug": "menu-entry-swapper",
         "modId": 6402302,
         "description": "Reorder, hide and recolour your right click menus, and pick your left click and shift click",
         "notLive": "Coming soon"
@@ -9,6 +10,7 @@
     {
         "table": "plugins",
         "name": "Farming Timer",
+        "slug": "farming-timer",
         "modId": 6481301,
         "description": "Tracks your farming patches and Player Owned Farm animals, with teleports for your farm run",
         "notLive": "Coming soon"
@@ -16,6 +18,7 @@
     {
         "table": "plugins",
         "name": "Runic Attunement Helper",
+        "slug": "runic-attunement-helper",
         "modId": 6517669,
         "description": "Shows which runecrafting trips and consumables earn you the most",
         "notLive": "Coming soon"
@@ -23,6 +26,7 @@
     {
         "table": "plugins",
         "name": "Fashionscape",
+        "slug": "fashionscape",
         "modId": 6486430,
         "description": "Pick a colour and find every wearable item that matches it",
         "notLive": "Coming soon"
@@ -30,6 +34,7 @@
     {
         "table": "plugins",
         "name": "Skills Calculator",
+        "slug": "skills-calculator",
         "modId": 6486413,
         "description": "Plans your route to a target level and tracks your XP as you train",
         "notLive": "In development"
